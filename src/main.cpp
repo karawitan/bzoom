@@ -1,0 +1,726 @@
+// bzoom - macOS-style full-screen zoom for Windows.
+//
+// Built on the Windows Magnification API (Magnification.dll).
+// 64-bit only: the API is not supported under WOW64.
+//
+// Controls (global hotkeys):
+//   Alt+= / Alt++             zoom in
+//   Alt+-                     zoom out
+//   Alt+arrows                pan while zoomed (cursor follows the view)
+//   Mouse move                viewport follows pointer (macOS continuous mode)
+//   Ctrl+Alt+0                reset to 100%
+//   Ctrl+Alt+Z                toggle zoom on/off
+//   Two-finger swipe up/down  zoom in/out (while zoomed)
+//   Pinch / Alt+wheel         zoom (Magic Utilities trackpad gesture)
+//   Alt+wheel                 zoom in/out
+//   Tilt wheel / h-swipe      pan horizontally (while zoomed)
+//   Tray icon                 menu: zoom in/out/reset, exit
+
+#define NOMINMAX
+#include <windows.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+// Magnification API is loaded dynamically so the project builds with any
+// toolchain (MSVC, MinGW, clang-cl) without Magnification.lib/import libs.
+typedef BOOL (WINAPI *MagInitialize_t)();
+typedef BOOL (WINAPI *MagUninitialize_t)();
+typedef BOOL (WINAPI *MagSetFullscreenTransform_t)(float, int, int);
+typedef BOOL (WINAPI *MagSetInputTransform_t)(BOOL, RECT*, RECT*);
+
+static HMODULE g_magDll = nullptr;
+static MagInitialize_t pMagInitialize = nullptr;
+static MagUninitialize_t pMagUninitialize = nullptr;
+static MagSetFullscreenTransform_t pMagSetFullscreenTransform = nullptr;
+static MagSetInputTransform_t pMagSetInputTransform = nullptr;
+
+static bool LoadMagnification()
+{
+    g_magDll = LoadLibraryW(L"Magnification.dll");
+    if (!g_magDll)
+    {
+        return false;
+    }
+    pMagInitialize = reinterpret_cast<MagInitialize_t>(
+        GetProcAddress(g_magDll, "MagInitialize"));
+    pMagUninitialize = reinterpret_cast<MagUninitialize_t>(
+        GetProcAddress(g_magDll, "MagUninitialize"));
+    pMagSetFullscreenTransform = reinterpret_cast<MagSetFullscreenTransform_t>(
+        GetProcAddress(g_magDll, "MagSetFullscreenTransform"));
+    pMagSetInputTransform = reinterpret_cast<MagSetInputTransform_t>(
+        GetProcAddress(g_magDll, "MagSetInputTransform"));
+    return pMagInitialize && pMagUninitialize &&
+           pMagSetFullscreenTransform && pMagSetInputTransform;
+}
+
+static constexpr float kMinZoom = 1.0f;
+static constexpr float kMaxZoom = 16.0f;
+static constexpr float kZoomStep = 1.25f;
+static constexpr UINT_PTR kPanTimer = 1;
+static constexpr UINT_PTR kFollowTimer = 2;
+static constexpr UINT kHotkeyZoomIn = 1;
+static constexpr UINT kHotkeyZoomOut = 2;
+static constexpr UINT kHotkeyZoomReset = 3;
+static constexpr UINT kHotkeyZoomToggle = 4;
+static constexpr UINT kHotkeyPanLeft = 5;
+static constexpr UINT kHotkeyPanRight = 6;
+static constexpr UINT kHotkeyPanUp = 7;
+static constexpr UINT kHotkeyPanDown = 8;
+static constexpr int kPanStep = 40;
+static constexpr UINT kTrayCallback = WM_APP + 1;
+static constexpr UINT kWheelZoom = WM_APP + 2;
+static constexpr UINT kWheelPan = WM_APP + 3;
+static constexpr UINT kMenuZoomIn = 1001;
+static constexpr UINT kMenuZoomOut = 1002;
+static constexpr UINT kMenuZoomReset = 1003;
+static constexpr UINT kMenuExit = 1004;
+static constexpr int kSplashWidth = 500;
+static constexpr int kSplashHeight = 340;
+static constexpr int kAppIconResourceId = 1;
+
+static float g_zoom = 1.0f;
+static float g_zoomTarget = 1.0f;
+static int g_offsetX = 0;
+static int g_offsetY = 0;
+static int g_targetOffsetX = 0;
+static int g_targetOffsetY = 0;
+static HWND g_hwnd = nullptr;
+static HWND g_splash = nullptr;
+static NOTIFYICONDATAW g_nid{};
+static bool g_trayAdded = false;
+static HHOOK g_mouseHook = nullptr;
+
+static HICON LoadAppIcon(int width, int height)
+{
+    HICON icon = static_cast<HICON>(LoadImageW(
+        GetModuleHandleW(nullptr), MAKEINTRESOURCEW(kAppIconResourceId),
+        IMAGE_ICON, width, height, LR_SHARED));
+    if (!icon)
+    {
+        icon = static_cast<HICON>(LoadImageW(nullptr, MAKEINTRESOURCEW(32512),
+                                             IMAGE_ICON, width, height, LR_SHARED));
+    }
+    return icon;
+}
+
+static HICON LoadLargeAppIcon()
+{
+    return LoadAppIcon(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
+}
+
+static HICON LoadSmallAppIcon()
+{
+    return LoadAppIcon(GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+}
+
+static int DesktopW() { return GetSystemMetrics(SM_CXSCREEN); }
+static int DesktopH() { return GetSystemMetrics(SM_CYSCREEN); }
+
+static void VisibleSize(float zoom, int* w, int* h)
+{
+    *w = static_cast<int>(DesktopW() / zoom);
+    *h = static_cast<int>(DesktopH() / zoom);
+}
+
+static void ClampOffsets()
+{
+    int vw, vh;
+    VisibleSize(g_zoomTarget, &vw, &vh);
+    const int maxX = std::max(0, DesktopW() - vw);
+    const int maxY = std::max(0, DesktopH() - vh);
+    g_targetOffsetX = std::clamp(g_targetOffsetX, 0, maxX);
+    g_targetOffsetY = std::clamp(g_targetOffsetY, 0, maxY);
+}
+
+// Apply the current animated zoom/offset to the screen.
+static bool ApplyZoom()
+{
+    const int vw = static_cast<int>(DesktopW() / g_zoom);
+    const int vh = static_cast<int>(DesktopH() / g_zoom);
+
+    if (!pMagSetFullscreenTransform(g_zoom, g_offsetX, g_offsetY))
+    {
+        return false;
+    }
+
+    // Required from Windows 10 1703: route pen/touch input in the
+    // magnified view back to the real screen coordinates.
+    RECT source{ g_offsetX, g_offsetY,
+                 g_offsetX + vw, g_offsetY + vh };
+    RECT dest{ 0, 0, DesktopW(), DesktopH() };
+    return pMagSetInputTransform(g_zoom > 1.0f, &source, &dest) != FALSE;
+}
+
+// Zoom by factor, keeping the desktop point under the cursor stable.
+static void ZoomBy(float factor)
+{
+    const float prevZoom = g_zoomTarget;
+    g_zoomTarget = std::clamp(g_zoomTarget * factor, kMinZoom, kMaxZoom);
+    if (g_zoomTarget == prevZoom)
+    {
+        return;
+    }
+
+    if (g_zoomTarget > 1.0f && prevZoom > 1.0f)
+    {
+        POINT cursor{};
+        GetCursorPos(&cursor);
+
+        const float oldW = DesktopW() / prevZoom;
+        const float oldH = DesktopH() / prevZoom;
+        const float newW = DesktopW() / g_zoomTarget;
+        const float newH = DesktopH() / g_zoomTarget;
+
+        const float relX = static_cast<float>(cursor.x - g_targetOffsetX) / oldW;
+        const float relY = static_cast<float>(cursor.y - g_targetOffsetY) / oldH;
+
+        g_targetOffsetX = static_cast<int>(cursor.x - relX * newW + 0.5f);
+        g_targetOffsetY = static_cast<int>(cursor.y - relY * newH + 0.5f);
+    }
+    else if (g_zoomTarget == 1.0f)
+    {
+        g_targetOffsetX = 0;
+        g_targetOffsetY = 0;
+    }
+    else if (prevZoom <= 1.0f)
+    {
+        // Zooming in from 100%: center the view on the cursor.
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        int vw, vh;
+        VisibleSize(g_zoomTarget, &vw, &vh);
+        g_targetOffsetX = cursor.x - vw / 2;
+        g_targetOffsetY = cursor.y - vh / 2;
+    }
+
+    ClampOffsets();
+    SetTimer(g_hwnd, kPanTimer, 16, nullptr); // ensure animation runs
+}
+
+static void ZoomReset()
+{
+    g_zoomTarget = 1.0f;
+    g_targetOffsetX = 0;
+    g_targetOffsetY = 0;
+    SetTimer(g_hwnd, kPanTimer, 16, nullptr);
+}
+
+static void ZoomToggle()
+{
+    if (g_zoomTarget > 1.0f)
+    {
+        ZoomReset();
+    }
+    else
+    {
+        g_zoomTarget = 2.0f;
+        g_targetOffsetX = (DesktopW() - DesktopW() / 2.0f) / 2;
+        g_targetOffsetY = (DesktopH() - DesktopH() / 2.0f) / 2;
+        ClampOffsets();
+        SetTimer(g_hwnd, kPanTimer, 16, nullptr);
+    }
+}
+
+static void PanBy(int dx, int dy)
+{
+    if (g_zoomTarget <= 1.0f)
+    {
+        return;
+    }
+    g_targetOffsetX += dx;
+    g_targetOffsetY += dy;
+    ClampOffsets();
+    SetTimer(g_hwnd, kPanTimer, 16, nullptr);
+}
+
+// Keep the magnified viewport centered on the pointer — macOS "screen
+// image moves continuously with pointer" behavior. Once the view hits a
+// desktop edge the offset clamps, so the pointer can still reach every
+// screen corner. PanAndFollow keeps working because it moves the cursor
+// itself, which the next poll picks up consistently.
+static void FollowCursor()
+{
+    if (g_zoomTarget <= 1.0f)
+    {
+        return;
+    }
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    int vw, vh;
+    VisibleSize(g_zoomTarget, &vw, &vh);
+    const int nx = cursor.x - vw / 2;
+    const int ny = cursor.y - vh / 2;
+    if (nx == g_targetOffsetX && ny == g_targetOffsetY)
+    {
+        return;
+    }
+    g_targetOffsetX = nx;
+    g_targetOffsetY = ny;
+    ClampOffsets();
+    SetTimer(g_hwnd, kPanTimer, 16, nullptr);
+}
+
+// Pan and move the cursor with the view so the pointer travels along.
+static void PanAndFollow(int dx, int dy)
+{
+    if (g_zoomTarget <= 1.0f)
+    {
+        return;
+    }
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    SetCursorPos(cursor.x + static_cast<int>(dx * g_zoom),
+                 cursor.y + static_cast<int>(dy * g_zoom));
+    PanBy(dx, dy);
+}
+
+// Convert wheel deltas into zoom steps (shared by pinch and swipe).
+static void WheelZoom(short delta)
+{
+    static short accumulated = 0;
+    accumulated += delta;
+    const float step = 1.10f;
+    while (accumulated >= WHEEL_DELTA)
+    {
+        ZoomBy(step);
+        accumulated -= WHEEL_DELTA;
+    }
+    while (accumulated <= -WHEEL_DELTA)
+    {
+        ZoomBy(1.0f / step);
+        accumulated += WHEEL_DELTA;
+    }
+}
+
+// Global wheel hook. Alt+wheel always zooms; a plain wheel
+// (two-finger swipe) zooms only while magnified so normal scrolling
+// still works at 100%. Swallowed events never reach the focused app.
+static LRESULT CALLBACK LowLevelMouseProc(int code, WPARAM wParam, LPARAM lParam)
+{
+    if (code == HC_ACTION && wParam == WM_MOUSEWHEEL)
+    {
+        const auto* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+        const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        if (alt || g_zoomTarget > 1.0f)
+        {
+            PostMessageW(g_hwnd, kWheelZoom,
+                         GET_WHEEL_DELTA_WPARAM(m->mouseData), 0);
+            return 1;
+        }
+    }
+    // Tilt wheel / trackpad horizontal swipe pans sideways while zoomed;
+    // at 100% the events pass through to the focused app as usual.
+    if (code == HC_ACTION && wParam == WM_MOUSEHWHEEL &&
+        g_zoomTarget > 1.0f)
+    {
+        const auto* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+        PostMessageW(g_hwnd, kWheelPan,
+                     GET_WHEEL_DELTA_WPARAM(m->mouseData), 0);
+        return 1;
+    }
+    return CallNextHookEx(g_mouseHook, code, wParam, lParam);
+}
+
+// Smooth animation: ease current transform toward target each frame.
+static void Animate()
+{
+    constexpr float kEase = 0.35f;
+    bool done = true;
+
+    if (std::fabs(g_zoom - g_zoomTarget) > 0.001f)
+    {
+        g_zoom += (g_zoomTarget - g_zoom) * kEase;
+        if (std::fabs(g_zoom - g_zoomTarget) <= 0.001f)
+        {
+            g_zoom = g_zoomTarget;
+        }
+        done = false;
+    }
+    if (g_offsetX != g_targetOffsetX)
+    {
+        g_offsetX += static_cast<int>((g_targetOffsetX - g_offsetX) * kEase);
+        if (std::abs(g_targetOffsetX - g_offsetX) <= 1)
+        {
+            g_offsetX = g_targetOffsetX;
+        }
+        done = false;
+    }
+    if (g_offsetY != g_targetOffsetY)
+    {
+        g_offsetY += static_cast<int>((g_targetOffsetY - g_offsetY) * kEase);
+        if (std::abs(g_targetOffsetY - g_offsetY) <= 1)
+        {
+            g_offsetY = g_targetOffsetY;
+        }
+        done = false;
+    }
+
+    if (!done)
+    {
+        ApplyZoom();
+    }
+    else
+    {
+        KillTimer(g_hwnd, kPanTimer);
+    }
+}
+
+static void UpdateTrayTip()
+{
+    if (!g_trayAdded)
+    {
+        return;
+    }
+    wchar_t tip[64];
+    swprintf_s(tip, L"bzoom - %.0f%%", g_zoom * 100.0f);
+    wcsncpy_s(g_nid.szTip, tip, _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+}
+
+static void AddTrayIcon()
+{
+    g_nid.cbSize = sizeof(g_nid);
+    g_nid.hWnd = g_hwnd;
+    g_nid.uID = 1;
+    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    g_nid.uCallbackMessage = kTrayCallback;
+    g_nid.hIcon = LoadSmallAppIcon();
+    wcscpy_s(g_nid.szTip, L"bzoom");
+    g_trayAdded = Shell_NotifyIconW(NIM_ADD, &g_nid) != FALSE;
+}
+
+static void ShowTrayMenu()
+{
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, kMenuZoomIn, L"Zoom In\tAlt+=");
+    AppendMenuW(menu, MF_STRING, kMenuZoomOut, L"Zoom Out\tAlt+-");
+    AppendMenuW(menu, MF_STRING, kMenuZoomReset, L"Reset 100%\tCtrl+Alt+0");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kMenuExit, L"Exit");
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    SetForegroundWindow(g_hwnd);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, nullptr);
+    DestroyMenu(menu);
+}
+
+static HFONT SplashFont(int height, int weight)
+{
+    return CreateFontW(-height, 0, 0, 0, weight, FALSE, FALSE, FALSE,
+                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                       CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+}
+
+static void PaintSplash(HWND hwnd)
+{
+    PAINTSTRUCT ps{};
+    HDC hdc = BeginPaint(hwnd, &ps);
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+
+    HBRUSH background = CreateSolidBrush(RGB(17, 24, 39));
+    HBRUSH accentBrush = CreateSolidBrush(RGB(59, 130, 246));
+    FillRect(hdc, &rc, background);
+
+    RECT stripe{ 0, 0, rc.right, 6 };
+    FillRect(hdc, &stripe, accentBrush);
+
+    HFONT titleFont = SplashFont(30, FW_SEMIBOLD);
+    HFONT sectionFont = SplashFont(13, FW_SEMIBOLD);
+    HFONT bodyFont = SplashFont(16, FW_NORMAL);
+    HFONT smallFont = SplashFont(13, FW_NORMAL);
+
+    SetBkMode(hdc, TRANSPARENT);
+    int y = 24;
+    auto drawLine = [&](HFONT font, COLORREF color, int height, const wchar_t* text) {
+        RECT line{ 32, y, rc.right - 32, y + height };
+        SelectObject(hdc, font);
+        SetTextColor(hdc, color);
+        DrawTextW(hdc, text, -1, &line, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        y += height;
+    };
+
+    drawLine(titleFont, RGB(248, 250, 252), 40, L"bzoom");
+    drawLine(bodyFont, RGB(148, 163, 184), 25, L"macOS-style full-screen zoom");
+    y += 14;
+    drawLine(sectionFont, RGB(96, 165, 250), 22, L"QUICK START");
+
+    auto drawShortcut = [&](const wchar_t* keys, const wchar_t* action) {
+        RECT keyRect{ 32, y, 205, y + 24 };
+        RECT actionRect{ 215, y, rc.right - 32, y + 24 };
+        SelectObject(hdc, bodyFont);
+        SetTextColor(hdc, RGB(147, 197, 253));
+        DrawTextW(hdc, keys, -1, &keyRect, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        SetTextColor(hdc, RGB(226, 232, 240));
+        DrawTextW(hdc, action, -1, &actionRect, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        y += 24;
+    };
+
+    drawShortcut(L"Alt+= / Alt+-", L"zoom in / out");
+    drawShortcut(L"Ctrl+Alt+Z", L"toggle zoom");
+    drawShortcut(L"Ctrl+Alt+0", L"reset to 100%");
+    drawShortcut(L"Alt+arrows", L"pan while zoomed");
+    drawShortcut(L"Mouse move", L"viewport follows pointer");
+    drawShortcut(L"Pinch / Alt+wheel", L"zoom");
+    y += 12;
+    drawLine(smallFont, RGB(148, 163, 184), 22, L"Click anywhere to dismiss");
+
+    SelectObject(hdc, GetStockObject(SYSTEM_FONT));
+    DeleteObject(titleFont);
+    DeleteObject(sectionFont);
+    DeleteObject(bodyFont);
+    DeleteObject(smallFont);
+    DeleteObject(background);
+    DeleteObject(accentBrush);
+    EndPaint(hwnd, &ps);
+}
+
+static LRESULT CALLBACK SplashWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    switch (msg)
+    {
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_PAINT:
+        PaintSplash(hwnd);
+        return 0;
+
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+    case WM_NCLBUTTONDOWN:
+    case WM_NCRBUTTONDOWN:
+    case WM_NCMBUTTONDOWN:
+        DestroyWindow(hwnd);
+        return 0;
+
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE)
+        {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+    case WM_NCDESTROY:
+        if (g_splash == hwnd)
+        {
+            g_splash = nullptr;
+        }
+        return 0;
+
+    default:
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
+static void ShowSplash(HINSTANCE hInstance)
+{
+    constexpr wchar_t className[] = L"bzoomSplash";
+    WNDCLASSW existing{};
+    if (!GetClassInfoW(hInstance, className, &existing))
+    {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = SplashWndProc;
+        wc.hInstance = hInstance;
+        wc.lpszClassName = className;
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        wc.hIcon = LoadLargeAppIcon();
+        RegisterClassW(&wc);
+    }
+
+    const int x = (DesktopW() - kSplashWidth) / 2;
+    const int y = (DesktopH() - kSplashHeight) / 2;
+    g_splash = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                               className, L"bzoom quick start", WS_POPUP,
+                               x, y, kSplashWidth, kSplashHeight,
+                               nullptr, nullptr, hInstance, nullptr);
+    if (!g_splash)
+    {
+        return;
+    }
+
+    HRGN region = CreateRoundRectRgn(0, 0, kSplashWidth + 1, kSplashHeight + 1, 18, 18);
+    if (region)
+    {
+        if (!SetWindowRgn(g_splash, region, TRUE))
+        {
+            DeleteObject(region);
+        }
+    }
+    ShowWindow(g_splash, SW_SHOW);
+    SetWindowPos(g_splash, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetForegroundWindow(g_splash);
+    UpdateWindow(g_splash);
+}
+
+static void Cleanup()
+{
+    if (g_splash)
+    {
+        DestroyWindow(g_splash);
+    }
+    if (g_trayAdded)
+    {
+        Shell_NotifyIconW(NIM_DELETE, &g_nid);
+        g_trayAdded = false;
+    }
+    if (g_mouseHook)
+    {
+        UnhookWindowsHookEx(g_mouseHook);
+        g_mouseHook = nullptr;
+    }
+    pMagSetInputTransform(FALSE, nullptr, nullptr);
+    pMagSetFullscreenTransform(1.0f, 0, 0);
+    pMagUninitialize();
+}
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    switch (msg)
+    {
+    case WM_HOTKEY:
+        switch (wParam)
+        {
+        case kHotkeyZoomIn:  ZoomBy(kZoomStep); break;
+        case kHotkeyZoomOut: ZoomBy(1.0f / kZoomStep); break;
+        case kHotkeyZoomReset: ZoomReset(); break;
+        case kHotkeyZoomToggle: ZoomToggle(); break;
+        case kHotkeyPanLeft:  PanAndFollow(-kPanStep, 0); break;
+        case kHotkeyPanRight: PanAndFollow(kPanStep, 0); break;
+        case kHotkeyPanUp:    PanAndFollow(0, -kPanStep); break;
+        case kHotkeyPanDown:  PanAndFollow(0, kPanStep); break;
+        }
+        UpdateTrayTip();
+        return 0;
+
+    case WM_TIMER:
+        if (wParam == kPanTimer)
+        {
+            Animate();
+        }
+        else if (wParam == kFollowTimer)
+        {
+            FollowCursor();
+        }
+        return 0;
+
+    case kWheelZoom:
+        WheelZoom(static_cast<short>(wParam));
+        UpdateTrayTip();
+        return 0;
+
+    case kWheelPan:
+        // Wheel delta is in screen-orientation units; positive = right.
+        PanBy(static_cast<short>(wParam) / 3, 0);
+        return 0;
+
+    case kTrayCallback:
+        if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU)
+        {
+            ShowTrayMenu();
+        }
+        else if (LOWORD(lParam) == NIN_SELECT)
+        {
+            ZoomToggle();
+            UpdateTrayTip();
+        }
+        return 0;
+
+    case WM_COMMAND:
+        switch (LOWORD(wParam))
+        {
+        case kMenuZoomIn:    ZoomBy(kZoomStep); break;
+        case kMenuZoomOut:   ZoomBy(1.0f / kZoomStep); break;
+        case kMenuZoomReset: ZoomReset(); break;
+        case kMenuExit:      DestroyWindow(hwnd); break;
+        }
+        UpdateTrayTip();
+        return 0;
+
+    case WM_DESTROY:
+        Cleanup();
+        PostQuitMessage(0);
+        return 0;
+
+    default:
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int)
+{
+    HANDLE singleInstanceMutex = CreateMutexW(nullptr, TRUE, L"Local\\bzoom.single-instance");
+    if (!singleInstanceMutex)
+    {
+        return 1;
+    }
+    if (GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        CloseHandle(singleInstanceMutex);
+        return 0;
+    }
+
+    if (!LoadMagnification() || !pMagInitialize())
+    {
+        MessageBoxW(nullptr, L"Magnification API unavailable - is another magnifier running?",
+                    L"bzoom", MB_ICONERROR);
+        return 1;
+    }
+
+    // Apply a neutral 1.0x transform so the API owns the screen pipeline.
+    pMagSetFullscreenTransform(1.0f, 0, 0);
+
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInstance;
+    wc.lpszClassName = L"bzoomWindow";
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hIcon = LoadLargeAppIcon();
+    RegisterClassW(&wc);
+
+    // Message-only window: receives hotkeys, timers, tray callbacks.
+    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"bzoom",
+                             0, 0, 0, 0, 0,
+                             HWND_MESSAGE, nullptr, hInstance, nullptr);
+    if (!g_hwnd)
+    {
+        pMagUninitialize();
+        return 1;
+    }
+
+    const int mod = MOD_CONTROL | MOD_ALT;
+    RegisterHotKey(g_hwnd, kHotkeyZoomIn,    MOD_ALT, VK_OEM_PLUS);
+    RegisterHotKey(g_hwnd, kHotkeyZoomIn,    MOD_ALT, VK_ADD);
+    RegisterHotKey(g_hwnd, kHotkeyZoomOut,   MOD_ALT, VK_OEM_MINUS);
+    RegisterHotKey(g_hwnd, kHotkeyZoomOut,   MOD_ALT, VK_SUBTRACT);
+    RegisterHotKey(g_hwnd, kHotkeyZoomReset, mod, '0');
+    RegisterHotKey(g_hwnd, kHotkeyZoomToggle,mod, 'Z');
+    RegisterHotKey(g_hwnd, kHotkeyPanLeft,   MOD_ALT, VK_LEFT);
+    RegisterHotKey(g_hwnd, kHotkeyPanRight,  MOD_ALT, VK_RIGHT);
+    RegisterHotKey(g_hwnd, kHotkeyPanUp,     MOD_ALT, VK_UP);
+    RegisterHotKey(g_hwnd, kHotkeyPanDown,   MOD_ALT, VK_DOWN);
+
+    g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, LowLevelMouseProc,
+                                    nullptr, 0);
+
+    // Pointer-follow polling (~60fps while zoomed).
+    SetTimer(g_hwnd, kFollowTimer, 16, nullptr);
+
+    AddTrayIcon();
+    UpdateTrayTip();
+    ShowSplash(hInstance);
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+    {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    return static_cast<int>(msg.wParam);
+}

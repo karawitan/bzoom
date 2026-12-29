@@ -1,0 +1,95 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write  # GitHub Releases
+
+jobs:
+  build:
+    name: Build Win64 (MSVC)
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Enable MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1.13.0
+
+      - name: Compile bzoom.exe
+        shell: cmd
+        run: |
+          rc /nologo /i src /fo bzoom.res src\bzoom.rc
+          cl /std:c++20 /EHsc /W4 /O2 /DUNICODE /D_UNICODE src\main.cpp bzoom.res /Fe:bzoom.exe /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib shell32.lib
+
+      - name: Package unsigned artifact
+        if: vars.SIGNPATH_ENABLED == 'true'
+        uses: actions/upload-artifact@v7
+        id: unsigned
+        with:
+          name: unsigned-bzoom
+          path: bzoom.exe
+          retention-days: 1
+
+      - name: Sign via SignPath
+        # Requires repo variables/secrets:
+        #   vars.SIGNPATH_ENABLED = 'true'
+        #   secrets.SIGNPATH_API_TOKEN, secrets.SIGNPATH_ORGANIZATION_ID
+        if: vars.SIGNPATH_ENABLED == 'true'
+        uses: signpath/github-action-submit-signing-request@v2
+        id: signpath
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: bzoom
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+
+      - name: Use signed binary when present
+        shell: pwsh
+        run: |
+          if (Test-Path signed\bzoom.exe) { Copy-Item signed\bzoom.exe bzoom.exe -Force }
+          Get-AuthenticodeSignature .\bzoom.exe | Format-List Status,SignerCertificate
+
+      - name: Package release zip
+        shell: pwsh
+        id: package
+        run: |
+          $version = "${{ github.ref_name }}"
+          if ("${{ github.ref_type }}" -ne "tag") { $version = "dev-$(${env:GITHUB_SHA}.Substring(0,7))" }
+          $version = $version -replace '[^A-Za-z0-9._-]', '-'
+          $asset = "bzoom-$version-win64-portable.zip"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive bzoom.exe, README.md, LICENSE "dist\$asset" -Force
+          $hash = (Get-FileHash "dist\$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $asset" | Out-File "dist\$asset.sha256" -Encoding ascii
+          "asset=$asset" | Out-File $env:GITHUB_OUTPUT -Append -Encoding ascii
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: bzoom-package
+          path: dist/*
+          retention-days: 30
+
+      - name: Publish dev-latest prerelease
+        if: github.event_name == 'push' && github.ref_type != 'tag'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: dev-latest
+          name: bzoom dev-latest
+          prerelease: true
+          files: dist/*
+
+      - name: Publish tag release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*

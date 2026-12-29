@@ -1,0 +1,101 @@
+# Semgrep generic-mode rules for Win32 C/C++ security review.
+#
+# Scope note: generic mode is regex-level matching — no symbol resolution,
+# no dataflow, no comment/string awareness. These rules are tripwires that
+# surface risky call sites for human review; findings are NOT proof of
+# vulnerability. Tune `paths.exclude` and severities as noise data accrues.
+
+rules:
+  - id: win32-unqualified-loadlibrary
+    languages: [generic]
+    severity: WARNING
+    message: >-
+      LoadLibrary with a bare DLL name — DLL search-order hijacking risk.
+      Use a fully qualified path or LoadLibraryEx with
+      LOAD_LIBRARY_SEARCH_* flags.
+    paths:
+      include: ["*.cpp", "*.h", "*.hpp", "*.c", "*.cc"]
+    pattern-regex: (?i)LoadLibrary(Ex)?[AW]?\s*\(\s*L?"[A-Za-z0-9_.]+\.dll"
+
+  - id: win32-dynamic-proc-address
+    languages: [generic]
+    severity: INFO
+    message: >-
+      GetProcAddress dynamic binding — verify the resolved symbol name and
+      that every use checks for a NULL return before dereferencing.
+    paths:
+      include: ["*.cpp", "*.h", "*.hpp", "*.c", "*.cc"]
+    pattern-regex: (?i)GetProcAddress\s*\(
+
+  - id: win32-global-hook
+    languages: [generic]
+    severity: WARNING
+    message: >-
+      SetWindowsHookEx installs a global hook — intercepts keyboard/mouse
+      input system-wide. Review the callback for what it observes, what it
+      suppresses (return non-zero swallows the event), and hook lifetime.
+    paths:
+      include: ["*.cpp", "*.h", "*.hpp", "*.c", "*.cc"]
+    pattern-regex: (?i)SetWindowsHookEx[AW]?\s*\(
+
+  - id: win32-input-injection
+    languages: [generic]
+    severity: INFO
+    message: >-
+      Programmatic input synthesis (SetCursorPos/mouse_event/SendInput) —
+      warping the user pointer. Confirm coordinates are validated and the
+      call cannot fight real user input.
+    paths:
+      include: ["*.cpp", "*.h", "*.hpp", "*.c", "*.cc"]
+    pattern-regex: (?i)\b(SetCursorPos|mouse_event|SendInput|keybd_event)\s*\(
+
+  - id: win32-unsafe-string-fn
+    languages: [generic]
+    severity: WARNING
+    message: >-
+      Non-bounds-checked string function — classic buffer overflow source.
+      Use the *_s variants (wcscpy_s, swprintf_s) or std::string.
+    paths:
+      include: ["*.cpp", "*.h", "*.hpp", "*.c", "*.cc"]
+    pattern-regex: (?i)\b(strcpy|strcat|gets|sprintf|wsprintf[AW]?|wcscpy|wcscat)\s*\(
+
+  - id: win32-shell-exec
+    languages: [generic]
+    severity: WARNING
+    message: >-
+      Process/shell execution API — command injection risk if any part of
+      the target path or arguments comes from external input.
+    paths:
+      include: ["*.cpp", "*.h", "*.hpp", "*.c", "*.cc"]
+    pattern-regex: (?i)\b(WinExec|system|_wsystem|ShellExecute[AWEx]*|CreateProcess[AW]?)\s*\(
+
+  - id: win32-registry-write
+    languages: [generic]
+    severity: INFO
+    message: >-
+      Registry write — persistence/attack-surface marker (autostart keys,
+      file associations). Verify hive, key path and value contents.
+    paths:
+      include: ["*.cpp", "*.h", "*.hpp", "*.c", "*.cc"]
+    pattern-regex: (?i)\b(RegSetValue(Ex)?[AW]?|RegCreateKey(Ex)?[AW]?|RegSetKeyValue[AW]?)\s*\(
+
+  - id: win32-global-hotkey
+    languages: [generic]
+    severity: INFO
+    message: >-
+      RegisterHotKey claims a system-wide key combination — review for
+      conflicts and that failures are handled (hotkey may already be
+      owned by another app).
+    paths:
+      include: ["*.cpp", "*.h", "*.hpp", "*.c", "*.cc"]
+    pattern-regex: (?i)RegisterHotKey\s*\(
+
+  - id: win32-hardcoded-token
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      Possible hardcoded credential/token in source — secrets belong in
+      config or the credential store, never committed.
+    paths:
+      include: ["*.cpp", "*.h", "*.hpp", "*.c", "*.cc"]
+    pattern-regex: (?i)(token|password|passwd|secret|api_?key)\s*=\s*L?"[A-Za-z0-9_\-/+=]{16,}"
