@@ -14,15 +14,17 @@ macOS-style full-screen zoom for Windows, built on the native
 
 | Action | Input |
 | --- | --- |
-| Zoom in | `Alt+=` / `Alt++` |
-| Zoom out | `Alt+-` |
-| Pan (cursor follows view) | `Alt` + arrow keys |
+| Zoom in (while zoomed) | `Alt+=` / `Alt++` |
+| Zoom out (while zoomed) | `Alt+-` |
+| Pan (cursor follows view, while zoomed) | `Alt` + arrow keys |
 | Viewport follows pointer | Mouse move (while zoomed, ~60fps) |
 | Reset to 100% | `Ctrl+Alt+0` |
 | Toggle zoom | `Ctrl+Alt+Z` or left-click tray icon |
 | Zoom in/out (trackpad) | two-finger swipe up/down (while zoomed) |
 | Zoom (pinch gesture) | `Alt` + wheel / pinch |
 | Menu / exit | Right-click tray icon |
+
+Alt-based zoom and pan hotkeys are registered only while zoomed, so they do not capture browser, Explorer, or application shortcuts at 100%.
 
 ## Build
 

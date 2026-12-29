@@ -3,9 +3,9 @@
 // Built on the Windows Magnification API (Magnification.dll).
 // 64-bit only: the API is not supported under WOW64.
 //
-// Controls (global hotkeys):
-//   Alt+= / Alt++             zoom in
-//   Alt+-                     zoom out
+// Controls (hotkeys):
+//   Alt+= / Alt++             zoom in (while zoomed)
+//   Alt+-                     zoom out (while zoomed)
 //   Alt+arrows                pan while zoomed (cursor follows the view)
 //   Mouse move                viewport follows pointer (macOS continuous mode)
 //   Ctrl+Alt+0                reset to 100%
@@ -67,6 +67,8 @@ static constexpr UINT kHotkeyPanLeft = 5;
 static constexpr UINT kHotkeyPanRight = 6;
 static constexpr UINT kHotkeyPanUp = 7;
 static constexpr UINT kHotkeyPanDown = 8;
+static constexpr UINT kHotkeyZoomInNumpad = 9;
+static constexpr UINT kHotkeyZoomOutNumpad = 10;
 static constexpr int kPanStep = 40;
 static constexpr UINT kTrayCallback = WM_APP + 1;
 static constexpr UINT kWheelZoom = WM_APP + 2;
@@ -89,6 +91,7 @@ static HWND g_hwnd = nullptr;
 static HWND g_splash = nullptr;
 static NOTIFYICONDATAW g_nid{};
 static bool g_trayAdded = false;
+static bool g_zoomHotkeysRegistered = false;
 static HHOOK g_mouseHook = nullptr;
 
 static HICON LoadAppIcon(int width, int height)
@@ -116,6 +119,79 @@ static HICON LoadSmallAppIcon()
 
 static int DesktopW() { return GetSystemMetrics(SM_CXSCREEN); }
 static int DesktopH() { return GetSystemMetrics(SM_CYSCREEN); }
+
+// Alt-based zoom/pan keys are registered only while magnification is
+// active. At 100% they remain available to browsers, Explorer, Excel,
+// and other applications; Ctrl+Alt+Z and Alt+wheel can still enter zoom.
+static void UnregisterZoomHotkeys()
+{
+    if (!g_zoomHotkeysRegistered)
+    {
+        return;
+    }
+    UnregisterHotKey(g_hwnd, kHotkeyZoomIn);
+    UnregisterHotKey(g_hwnd, kHotkeyZoomInNumpad);
+    UnregisterHotKey(g_hwnd, kHotkeyZoomOut);
+    UnregisterHotKey(g_hwnd, kHotkeyZoomOutNumpad);
+    UnregisterHotKey(g_hwnd, kHotkeyPanLeft);
+    UnregisterHotKey(g_hwnd, kHotkeyPanRight);
+    UnregisterHotKey(g_hwnd, kHotkeyPanUp);
+    UnregisterHotKey(g_hwnd, kHotkeyPanDown);
+    g_zoomHotkeysRegistered = false;
+}
+
+static bool RegisterZoomHotkeys()
+{
+    if (g_zoomHotkeysRegistered)
+    {
+        return true;
+    }
+
+    struct Hotkey
+    {
+        UINT id;
+        UINT modifiers;
+        UINT key;
+    };
+    constexpr Hotkey hotkeys[] = {
+        { kHotkeyZoomIn,        MOD_ALT, VK_OEM_PLUS  },
+        { kHotkeyZoomInNumpad,  MOD_ALT, VK_ADD       },
+        { kHotkeyZoomOut,       MOD_ALT, VK_OEM_MINUS },
+        { kHotkeyZoomOutNumpad, MOD_ALT, VK_SUBTRACT  },
+        { kHotkeyPanLeft,       MOD_ALT, VK_LEFT      },
+        { kHotkeyPanRight,      MOD_ALT, VK_RIGHT     },
+        { kHotkeyPanUp,         MOD_ALT, VK_UP        },
+        { kHotkeyPanDown,       MOD_ALT, VK_DOWN      },
+    };
+
+    for (const Hotkey& hotkey : hotkeys)
+    {
+        if (!RegisterHotKey(g_hwnd, hotkey.id, hotkey.modifiers, hotkey.key))
+        {
+            // Avoid leaving a partial registration behind if another app
+            // already owns one of these combinations.
+            for (const Hotkey& cleanup : hotkeys)
+            {
+                UnregisterHotKey(g_hwnd, cleanup.id);
+            }
+            return false;
+        }
+    }
+    g_zoomHotkeysRegistered = true;
+    return true;
+}
+
+static void SyncZoomHotkeys()
+{
+    if (g_zoomTarget > 1.0f || g_zoom > 1.0f)
+    {
+        RegisterZoomHotkeys();
+    }
+    else
+    {
+        UnregisterZoomHotkeys();
+    }
+}
 
 static void VisibleSize(float zoom, int* w, int* h)
 {
@@ -196,6 +272,7 @@ static void ZoomBy(float factor)
 
     ClampOffsets();
     SetTimer(g_hwnd, kPanTimer, 16, nullptr); // ensure animation runs
+    SyncZoomHotkeys();
 }
 
 static void ZoomReset()
@@ -204,6 +281,7 @@ static void ZoomReset()
     g_targetOffsetX = 0;
     g_targetOffsetY = 0;
     SetTimer(g_hwnd, kPanTimer, 16, nullptr);
+    SyncZoomHotkeys();
 }
 
 static void ZoomToggle()
@@ -220,6 +298,7 @@ static void ZoomToggle()
         ClampOffsets();
         SetTimer(g_hwnd, kPanTimer, 16, nullptr);
     }
+    SyncZoomHotkeys();
 }
 
 static void PanBy(int dx, int dy)
@@ -364,6 +443,7 @@ static void Animate()
     {
         KillTimer(g_hwnd, kPanTimer);
     }
+    SyncZoomHotkeys();
 }
 
 static void UpdateTrayTip()
@@ -458,7 +538,7 @@ static void PaintSplash(HWND hwnd)
         y += 24;
     };
 
-    drawShortcut(L"Alt+= / Alt+-", L"zoom in / out");
+    drawShortcut(L"Alt+= / Alt+-", L"zoom in/out while zoomed");
     drawShortcut(L"Ctrl+Alt+Z", L"toggle zoom");
     drawShortcut(L"Ctrl+Alt+0", L"reset to 100%");
     drawShortcut(L"Alt+arrows", L"pan while zoomed");
@@ -560,6 +640,9 @@ static void ShowSplash(HINSTANCE hInstance)
 
 static void Cleanup()
 {
+    UnregisterZoomHotkeys();
+    UnregisterHotKey(g_hwnd, kHotkeyZoomReset);
+    UnregisterHotKey(g_hwnd, kHotkeyZoomToggle);
     if (g_splash)
     {
         DestroyWindow(g_splash);
@@ -586,8 +669,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_HOTKEY:
         switch (wParam)
         {
-        case kHotkeyZoomIn:  ZoomBy(kZoomStep); break;
-        case kHotkeyZoomOut: ZoomBy(1.0f / kZoomStep); break;
+        case kHotkeyZoomIn:
+        case kHotkeyZoomInNumpad:  ZoomBy(kZoomStep); break;
+        case kHotkeyZoomOut:
+        case kHotkeyZoomOutNumpad: ZoomBy(1.0f / kZoomStep); break;
         case kHotkeyZoomReset: ZoomReset(); break;
         case kHotkeyZoomToggle: ZoomToggle(); break;
         case kHotkeyPanLeft:  PanAndFollow(-kPanStep, 0); break;
@@ -694,16 +779,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int)
     }
 
     const int mod = MOD_CONTROL | MOD_ALT;
-    RegisterHotKey(g_hwnd, kHotkeyZoomIn,    MOD_ALT, VK_OEM_PLUS);
-    RegisterHotKey(g_hwnd, kHotkeyZoomIn,    MOD_ALT, VK_ADD);
-    RegisterHotKey(g_hwnd, kHotkeyZoomOut,   MOD_ALT, VK_OEM_MINUS);
-    RegisterHotKey(g_hwnd, kHotkeyZoomOut,   MOD_ALT, VK_SUBTRACT);
     RegisterHotKey(g_hwnd, kHotkeyZoomReset, mod, '0');
     RegisterHotKey(g_hwnd, kHotkeyZoomToggle,mod, 'Z');
-    RegisterHotKey(g_hwnd, kHotkeyPanLeft,   MOD_ALT, VK_LEFT);
-    RegisterHotKey(g_hwnd, kHotkeyPanRight,  MOD_ALT, VK_RIGHT);
-    RegisterHotKey(g_hwnd, kHotkeyPanUp,     MOD_ALT, VK_UP);
-    RegisterHotKey(g_hwnd, kHotkeyPanDown,   MOD_ALT, VK_DOWN);
 
     g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, LowLevelMouseProc,
                                     nullptr, 0);
