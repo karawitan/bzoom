@@ -87,6 +87,15 @@ jobs:
           git tag -f dev-latest $env:GITHUB_SHA
           git push -f origin refs/tags/dev-latest
 
+      - name: Reset rolling release
+        if: github.event_name == 'push' && github.ref_type != 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view dev-latest --json tagName 2>$null
+          if ($LASTEXITCODE -eq 0) { gh release delete dev-latest --yes }
+
       - name: Publish dev-latest prerelease
         if: github.event_name == 'push' && github.ref_type != 'tag'
         uses: softprops/action-gh-release@v3
