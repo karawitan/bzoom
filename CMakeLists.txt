@@ -15,7 +15,7 @@ if(WIN32)
     target_sources(bzoom PRIVATE src/bzoom.rc)
 endif()
 
-target_link_libraries(bzoom PRIVATE user32 gdi32 shell32)
+target_link_libraries(bzoom PRIVATE user32 gdi32 shell32 ole32 propsys shlwapi uuid)
 
 # The Magnification API is loaded dynamically at runtime
 # (LoadLibrary/GetProcAddress), so no SDK import lib is needed.

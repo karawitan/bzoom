@@ -18,6 +18,16 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Generate build identity
+        shell: pwsh
+        id: buildinfo
+        run: |
+          $buildId = & ci\Write-BuildInfo.ps1 -RefName '${{ github.ref_name }}' -RefType '${{ github.ref_type }}'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "build_id=$buildId" | Out-File $env:GITHUB_OUTPUT -Append -Encoding ascii
 
       - name: Enable MSVC environment
         uses: ilammy/msvc-dev-cmd@v1.13.0
@@ -26,7 +36,7 @@ jobs:
         shell: cmd
         run: |
           rc /nologo /i src /fo bzoom.res src\bzoom.rc
-          cl /std:c++20 /EHsc /W4 /O2 /DUNICODE /D_UNICODE src\main.cpp bzoom.res /Fe:bzoom.exe /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib shell32.lib
+          cl /std:c++20 /EHsc /W4 /O2 /DUNICODE /D_UNICODE src\main.cpp bzoom.res /Fe:bzoom.exe /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib shell32.lib ole32.lib propsys.lib shlwapi.lib uuid.lib
 
       - name: Package unsigned artifact
         if: vars.SIGNPATH_ENABLED == 'true'
@@ -68,7 +78,8 @@ jobs:
           $version = $version -replace '[^A-Za-z0-9._-]', '-'
           $asset = "bzoom-$version-win64-portable.zip"
           New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive bzoom.exe, README.md, LICENSE "dist\$asset" -Force
+          Set-Content build.txt "${{ steps.buildinfo.outputs.build_id }}" -Encoding ascii
+          Compress-Archive -Path bzoom.exe,README.md,LICENSE,build.txt -DestinationPath "dist\$asset" -Force
           $hash = (Get-FileHash "dist\$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $asset" | Out-File "dist\$asset.sha256" -Encoding ascii
           "asset=$asset" | Out-File $env:GITHUB_OUTPUT -Append -Encoding ascii

@@ -4,12 +4,10 @@
 // 64-bit only: the API is not supported under WOW64.
 //
 // Controls (hotkeys):
-//   Alt+= / Alt++             zoom in (while zoomed)
+//   Alt++ / Alt+wheel         start zoom / zoom in
 //   Alt+-                     zoom out (while zoomed)
 //   Alt+arrows                pan while zoomed (cursor follows the view)
 //   Mouse move                viewport follows pointer (macOS continuous mode)
-//   Ctrl+Alt+0                reset to 100%
-//   Ctrl+Alt+Z                toggle zoom on/off
 //   Two-finger swipe up/down  zoom in/out (while zoomed)
 //   Pinch / Alt+wheel         zoom (Magic Utilities trackpad gesture)
 //   Alt+wheel                 zoom in/out
@@ -18,9 +16,15 @@
 
 #define NOMINMAX
 #include <windows.h>
+#include <shobjidl.h>
+#include <propkey.h>
+#include <propvarutil.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <string>
+
+#include "build_info.h"
 
 // Magnification API is loaded dynamically so the project builds with any
 // toolchain (MSVC, MinGW, clang-cl) without Magnification.lib/import libs.
@@ -61,18 +65,23 @@ static constexpr UINT_PTR kPanTimer = 1;
 static constexpr UINT_PTR kFollowTimer = 2;
 static constexpr UINT kHotkeyZoomIn = 1;
 static constexpr UINT kHotkeyZoomOut = 2;
-static constexpr UINT kHotkeyZoomReset = 3;
-static constexpr UINT kHotkeyZoomToggle = 4;
 static constexpr UINT kHotkeyPanLeft = 5;
 static constexpr UINT kHotkeyPanRight = 6;
 static constexpr UINT kHotkeyPanUp = 7;
 static constexpr UINT kHotkeyPanDown = 8;
 static constexpr UINT kHotkeyZoomInNumpad = 9;
 static constexpr UINT kHotkeyZoomOutNumpad = 10;
+static constexpr UINT kHotkeyZoomInShifted = 11;
 static constexpr int kPanStep = 40;
 static constexpr UINT kTrayCallback = WM_APP + 1;
 static constexpr UINT kWheelZoom = WM_APP + 2;
 static constexpr UINT kWheelPan = WM_APP + 3;
+static constexpr UINT kTrayMenuReopen = WM_APP + 4;
+static constexpr UINT kShowInformation = WM_APP + 5;
+static constexpr UINT kMouseRemapDrain = WM_APP + 6;
+static constexpr WPARAM kInfoAbout = 1;
+static constexpr WPARAM kInfoVersion = 2;
+static constexpr WPARAM kInfoUsage = 3;
 static constexpr UINT kMenuZoomIn = 1001;
 static constexpr UINT kMenuZoomOut = 1002;
 static constexpr UINT kMenuZoomReset = 1003;
@@ -80,6 +89,7 @@ static constexpr UINT kMenuExit = 1004;
 static constexpr int kSplashWidth = 500;
 static constexpr int kSplashHeight = 340;
 static constexpr int kAppIconResourceId = 1;
+static constexpr wchar_t kAppUserModelId[] = L"kalou.bzoom";
 
 static float g_zoom = 1.0f;
 static float g_zoomTarget = 1.0f;
@@ -92,7 +102,19 @@ static HWND g_splash = nullptr;
 static NOTIFYICONDATAW g_nid{};
 static bool g_trayAdded = false;
 static bool g_zoomHotkeysRegistered = false;
+static bool g_inputTransformActive = false;
 static HHOOK g_mouseHook = nullptr;
+static POINT g_trayMenuPoint{};
+
+struct RemappedMouseEvent
+{
+    POINT pt;
+};
+
+static constexpr ULONG_PTR kInjectedMouseInfo = 0x627a6d01;
+static RemappedMouseEvent g_mouseRemapPendingEvent{};
+static bool g_mouseRemapPending = false;
+static bool g_mouseRemapPosted = false;
 
 static HICON LoadAppIcon(int width, int height)
 {
@@ -120,17 +142,109 @@ static HICON LoadSmallAppIcon()
 static int DesktopW() { return GetSystemMetrics(SM_CXSCREEN); }
 static int DesktopH() { return GetSystemMetrics(SM_CYSCREEN); }
 
-// Alt-based zoom/pan keys are registered only while magnification is
-// active. At 100% they remain available to browsers, Explorer, Excel,
-// and other applications; Ctrl+Alt+Z and Alt+wheel can still enter zoom.
+static std::wstring AsciiToWide(const char* text)
+{
+    std::wstring result;
+    while (*text)
+    {
+        result.push_back(static_cast<wchar_t>(*text++));
+    }
+    return result;
+}
+
+static std::wstring BuildId()
+{
+    return AsciiToWide(BZOOM_BUILD_ID);
+}
+
+static void ShowAboutDialog()
+{
+    MessageBoxW(nullptr,
+                L"bzoom\n"
+                L"macOS-style full-screen zoom for Windows\n\n"
+                L"Copyright (c) 2026 Olivier KALOUDOFF",
+                L"About bzoom", MB_ICONINFORMATION | MB_TOPMOST);
+}
+
+static void ShowVersionDialog()
+{
+    const std::wstring text = L"bzoom version " + BuildId() + L"\nBuilt " +
+                              AsciiToWide(__DATE__) + L" " + AsciiToWide(__TIME__);
+    MessageBoxW(nullptr, text.c_str(), L"bzoom version", MB_ICONINFORMATION | MB_TOPMOST);
+}
+
+static void ShowUsageDialog()
+{
+    MessageBoxW(nullptr,
+                L"Alt++ / Alt+wheel - start zoom / zoom in\n"
+                L"Alt+- / Alt+wheel - zoom out while zoomed\n"
+                L"Alt+arrows - pan while zoomed\n"
+                L"Mouse move - viewport follows pointer while zoomed\n"
+                L"Pinch / Alt+wheel - zoom\n\n"
+                L"Right-click the tray icon for zoom, reset, and exit.\n"
+                L"Click the quickstart card to minimize it.",
+                L"bzoom usage", MB_ICONINFORMATION | MB_TOPMOST);
+}
+
+static void ShowInformationDialog(WPARAM command)
+{
+    switch (command)
+    {
+    case kInfoAbout:   ShowAboutDialog(); break;
+    case kInfoVersion: ShowVersionDialog(); break;
+    case kInfoUsage:   ShowUsageDialog(); break;
+    }
+}
+
+static bool HandleInformationCommand(LPWSTR commandLine)
+{
+    while (*commandLine == L' ' || *commandLine == L'\t')
+    {
+        ++commandLine;
+    }
+    wchar_t* end = commandLine + lstrlenW(commandLine);
+    while (end > commandLine && (end[-1] == L' ' || end[-1] == L'\t'))
+    {
+        *--end = L'\0';
+    }
+
+    WPARAM command = 0;
+    if (lstrcmpiW(commandLine, L"--about") == 0)
+    {
+        command = kInfoAbout;
+    }
+    else if (lstrcmpiW(commandLine, L"--version") == 0)
+    {
+        command = kInfoVersion;
+    }
+    else if (lstrcmpiW(commandLine, L"--usage") == 0)
+    {
+        command = kInfoUsage;
+    }
+    if (!command)
+    {
+        return false;
+    }
+
+    HWND runtime = FindWindowExW(HWND_MESSAGE, nullptr, L"bzoomWindow", L"bzoom");
+    if (runtime && PostMessageW(runtime, kShowInformation, command, 0))
+    {
+        return true;
+    }
+
+    ShowInformationDialog(command);
+    return true;
+}
+
+// Zoom-out/pan keys are registered only while magnification is active.
+// At 100% they remain available to browsers, Explorer, Excel, and other
+// applications; Alt++ and Alt+wheel can still enter zoom.
 static void UnregisterZoomHotkeys()
 {
     if (!g_zoomHotkeysRegistered)
     {
         return;
     }
-    UnregisterHotKey(g_hwnd, kHotkeyZoomIn);
-    UnregisterHotKey(g_hwnd, kHotkeyZoomInNumpad);
     UnregisterHotKey(g_hwnd, kHotkeyZoomOut);
     UnregisterHotKey(g_hwnd, kHotkeyZoomOutNumpad);
     UnregisterHotKey(g_hwnd, kHotkeyPanLeft);
@@ -154,8 +268,6 @@ static bool RegisterZoomHotkeys()
         UINT key;
     };
     constexpr Hotkey hotkeys[] = {
-        { kHotkeyZoomIn,        MOD_ALT, VK_OEM_PLUS  },
-        { kHotkeyZoomInNumpad,  MOD_ALT, VK_ADD       },
         { kHotkeyZoomOut,       MOD_ALT, VK_OEM_MINUS },
         { kHotkeyZoomOutNumpad, MOD_ALT, VK_SUBTRACT  },
         { kHotkeyPanLeft,       MOD_ALT, VK_LEFT      },
@@ -220,12 +332,16 @@ static bool ApplyZoom()
         return false;
     }
 
-    // Required from Windows 10 1703: route pen/touch input in the
-    // magnified view back to the real screen coordinates.
+    // Required from Windows 10 1703: route input in the magnified
+    // view back to the real screen coordinates. This needs
+    // UIAccess; when unavailable the mouse hook below performs the mapping.
     RECT source{ g_offsetX, g_offsetY,
                  g_offsetX + vw, g_offsetY + vh };
     RECT dest{ 0, 0, DesktopW(), DesktopH() };
-    return pMagSetInputTransform(g_zoom > 1.0f, &source, &dest) != FALSE;
+    g_inputTransformActive =
+        pMagSetInputTransform(g_zoom > 1.0f, &source, &dest) != FALSE &&
+        g_zoom > 1.0f;
+    return true;
 }
 
 // Zoom by factor, keeping the desktop point under the cursor stable.
@@ -281,23 +397,6 @@ static void ZoomReset()
     g_targetOffsetX = 0;
     g_targetOffsetY = 0;
     SetTimer(g_hwnd, kPanTimer, 16, nullptr);
-    SyncZoomHotkeys();
-}
-
-static void ZoomToggle()
-{
-    if (g_zoomTarget > 1.0f)
-    {
-        ZoomReset();
-    }
-    else
-    {
-        g_zoomTarget = 2.0f;
-        g_targetOffsetX = (DesktopW() - DesktopW() / 2.0f) / 2;
-        g_targetOffsetY = (DesktopH() - DesktopH() / 2.0f) / 2;
-        ClampOffsets();
-        SetTimer(g_hwnd, kPanTimer, 16, nullptr);
-    }
     SyncZoomHotkeys();
 }
 
@@ -372,11 +471,83 @@ static void WheelZoom(short delta)
     }
 }
 
+static bool QueueRemappedMouse(POINT pt)
+{
+    g_mouseRemapPendingEvent = { pt };
+    g_mouseRemapPending = true;
+    if (!g_mouseRemapPosted)
+    {
+        if (!PostMessageW(g_hwnd, kMouseRemapDrain, 0, 0))
+        {
+            g_mouseRemapPending = false;
+            return false;
+        }
+        g_mouseRemapPosted = true;
+    }
+    return true;
+}
+
+static POINT MapDisplayToDesktop(POINT pt)
+{
+    const float zoom = std::max(g_zoom, 1.0f);
+    const int vw = std::max(1, static_cast<int>(DesktopW() / zoom));
+    const int vh = std::max(1, static_cast<int>(DesktopH() / zoom));
+    const double scaleX = static_cast<double>(DesktopW()) / vw;
+    const double scaleY = static_cast<double>(DesktopH()) / vh;
+    const int x = static_cast<int>(std::lround(g_offsetX + pt.x / scaleX));
+    const int y = static_cast<int>(std::lround(g_offsetY + pt.y / scaleY));
+    return { std::clamp(x, 0, DesktopW() - 1),
+             std::clamp(y, 0, DesktopH() - 1) };
+}
+
+static void FillAbsoluteMouseInput(INPUT& input, POINT pt, DWORD flags)
+{
+    const double sx = 65535.0 / std::max(1, DesktopW() - 1);
+    const double sy = 65535.0 / std::max(1, DesktopH() - 1);
+    input.type = INPUT_MOUSE;
+    input.mi.dx = static_cast<LONG>(std::lround(pt.x * sx));
+    input.mi.dy = static_cast<LONG>(std::lround(pt.y * sy));
+    input.mi.dwFlags = flags | MOUSEEVENTF_ABSOLUTE;
+    input.mi.dwExtraInfo = kInjectedMouseInfo;
+}
+
+static void InjectRemappedMouse(const RemappedMouseEvent& event)
+{
+    INPUT input{};
+    FillAbsoluteMouseInput(input, event.pt, MOUSEEVENTF_MOVE);
+    SendInput(1, &input, sizeof(input));
+}
+
+static void DrainRemappedMouse()
+{
+    while (g_mouseRemapPending)
+    {
+        const RemappedMouseEvent event = g_mouseRemapPendingEvent;
+        g_mouseRemapPending = false;
+        InjectRemappedMouse(event);
+    }
+    g_mouseRemapPosted = false;
+}
+
 // Global wheel hook. Alt+wheel always zooms; a plain wheel
 // (two-finger swipe) zooms only while magnified so normal scrolling
 // still works at 100%. Swallowed events never reach the focused app.
 static LRESULT CALLBACK LowLevelMouseProc(int code, WPARAM wParam, LPARAM lParam)
 {
+    if (code == HC_ACTION)
+    {
+        const auto* hookEvent = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+        if (hookEvent->dwExtraInfo == kInjectedMouseInfo)
+        {
+            return CallNextHookEx(g_mouseHook, code, wParam, lParam);
+        }
+        if (!g_inputTransformActive && g_zoom > 1.0f &&
+            wParam == WM_MOUSEMOVE &&
+            QueueRemappedMouse(MapDisplayToDesktop(hookEvent->pt)))
+        {
+            return 1;
+        }
+    }
     if (code == HC_ACTION && wParam == WM_MOUSEWHEEL)
     {
         const auto* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
@@ -401,6 +572,21 @@ static LRESULT CALLBACK LowLevelMouseProc(int code, WPARAM wParam, LPARAM lParam
     return CallNextHookEx(g_mouseHook, code, wParam, lParam);
 }
 
+static int EaseOffset(int current, int target, float ease)
+{
+    const int delta = target - current;
+    if (delta == 0)
+    {
+        return current;
+    }
+    int step = static_cast<int>(delta * ease);
+    if (step == 0)
+    {
+        step = delta > 0 ? 1 : -1;
+    }
+    return current + step;
+}
+
 // Smooth animation: ease current transform toward target each frame.
 static void Animate()
 {
@@ -418,7 +604,7 @@ static void Animate()
     }
     if (g_offsetX != g_targetOffsetX)
     {
-        g_offsetX += static_cast<int>((g_targetOffsetX - g_offsetX) * kEase);
+        g_offsetX = EaseOffset(g_offsetX, g_targetOffsetX, kEase);
         if (std::abs(g_targetOffsetX - g_offsetX) <= 1)
         {
             g_offsetX = g_targetOffsetX;
@@ -427,7 +613,7 @@ static void Animate()
     }
     if (g_offsetY != g_targetOffsetY)
     {
-        g_offsetY += static_cast<int>((g_targetOffsetY - g_offsetY) * kEase);
+        g_offsetY = EaseOffset(g_offsetY, g_targetOffsetY, kEase);
         if (std::abs(g_targetOffsetY - g_offsetY) <= 1)
         {
             g_offsetY = g_targetOffsetY;
@@ -470,20 +656,154 @@ static void AddTrayIcon()
     g_trayAdded = Shell_NotifyIconW(NIM_ADD, &g_nid) != FALSE;
 }
 
-static void ShowTrayMenu()
+static void ShowTrayMenuAt(int x, int y)
 {
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, kMenuZoomIn, L"Zoom In\tAlt+=");
+    AppendMenuW(menu, MF_STRING, kMenuZoomIn, L"Zoom In\tAlt++");
     AppendMenuW(menu, MF_STRING, kMenuZoomOut, L"Zoom Out\tAlt+-");
-    AppendMenuW(menu, MF_STRING, kMenuZoomReset, L"Reset 100%\tCtrl+Alt+0");
+    AppendMenuW(menu, MF_STRING, kMenuZoomReset, L"Reset 100%");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuExit, L"Exit");
 
-    POINT pt{};
-    GetCursorPos(&pt);
     SetForegroundWindow(g_hwnd);
-    TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, nullptr);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON, x, y, 0, g_hwnd, nullptr);
     DestroyMenu(menu);
+}
+
+static void ShowTrayMenu()
+{
+    GetCursorPos(&g_trayMenuPoint);
+    ShowTrayMenuAt(g_trayMenuPoint.x, g_trayMenuPoint.y);
+}
+
+static HRESULT CreateJumpListTask(PCWSTR arguments, PCWSTR title, IShellLinkW** result)
+{
+    *result = nullptr;
+    wchar_t appPath[MAX_PATH];
+    if (!GetModuleFileNameW(nullptr, appPath, ARRAYSIZE(appPath)))
+    {
+        return HRESULT_FROM_WIN32(GetLastError());
+    }
+
+    IShellLinkW* link = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&link));
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    hr = link->SetPath(appPath);
+    if (SUCCEEDED(hr))
+    {
+        hr = link->SetArguments(arguments);
+    }
+    if (SUCCEEDED(hr))
+    {
+        hr = link->SetIconLocation(appPath, 0);
+    }
+    if (SUCCEEDED(hr))
+    {
+        IPropertyStore* store = nullptr;
+        hr = link->QueryInterface(IID_PPV_ARGS(&store));
+        if (SUCCEEDED(hr))
+        {
+            PROPVARIANT titleValue;
+            hr = InitPropVariantFromString(title, &titleValue);
+            if (SUCCEEDED(hr))
+            {
+                hr = store->SetValue(PKEY_Title, titleValue);
+                if (SUCCEEDED(hr))
+                {
+                    hr = store->Commit();
+                }
+                PropVariantClear(&titleValue);
+            }
+            store->Release();
+        }
+    }
+
+    if (SUCCEEDED(hr))
+    {
+        *result = link;
+    }
+    else
+    {
+        link->Release();
+    }
+    return hr;
+}
+
+static HRESULT AddJumpListTask(IObjectCollection* tasks, PCWSTR arguments, PCWSTR title)
+{
+    IShellLinkW* link = nullptr;
+    HRESULT hr = CreateJumpListTask(arguments, title, &link);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+    hr = tasks->AddObject(link);
+    link->Release();
+    return hr;
+}
+
+static void ConfigureTaskbarJumpList()
+{
+    ICustomDestinationList* destinationList = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_DestinationList, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&destinationList));
+    if (FAILED(hr))
+    {
+        return;
+    }
+
+    hr = destinationList->SetAppID(kAppUserModelId);
+    UINT minSlots = 0;
+    IObjectArray* removed = nullptr;
+    if (SUCCEEDED(hr))
+    {
+        hr = destinationList->BeginList(&minSlots, IID_PPV_ARGS(&removed));
+    }
+    if (removed)
+    {
+        removed->Release();
+    }
+
+    if (SUCCEEDED(hr))
+    {
+        IObjectCollection* tasks = nullptr;
+        hr = CoCreateInstance(CLSID_EnumerableObjectCollection, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&tasks));
+        if (SUCCEEDED(hr))
+        {
+            hr = AddJumpListTask(tasks, L"--about", L"About");
+            if (SUCCEEDED(hr))
+            {
+                hr = AddJumpListTask(tasks, L"--version", L"Version");
+            }
+            if (SUCCEEDED(hr))
+            {
+                hr = AddJumpListTask(tasks, L"--usage", L"Usage");
+            }
+            if (SUCCEEDED(hr))
+            {
+                IObjectArray* taskArray = nullptr;
+                hr = tasks->QueryInterface(IID_PPV_ARGS(&taskArray));
+                if (SUCCEEDED(hr))
+                {
+                    hr = destinationList->AddUserTasks(taskArray);
+                    taskArray->Release();
+                }
+            }
+            tasks->Release();
+        }
+    }
+
+    if (SUCCEEDED(hr))
+    {
+        destinationList->CommitList();
+    }
+    destinationList->Release();
 }
 
 static HFONT SplashFont(int height, int weight)
@@ -524,7 +844,9 @@ static void PaintSplash(HWND hwnd)
 
     drawLine(titleFont, RGB(248, 250, 252), 40, L"bzoom");
     drawLine(bodyFont, RGB(148, 163, 184), 25, L"macOS-style full-screen zoom");
-    y += 14;
+    const std::wstring buildLine = L"build " + BuildId();
+    drawLine(smallFont, RGB(100, 116, 139), 18, buildLine.c_str());
+    y += 10;
     drawLine(sectionFont, RGB(96, 165, 250), 22, L"QUICK START");
 
     auto drawShortcut = [&](const wchar_t* keys, const wchar_t* action) {
@@ -538,14 +860,14 @@ static void PaintSplash(HWND hwnd)
         y += 24;
     };
 
-    drawShortcut(L"Alt+= / Alt+-", L"zoom in/out while zoomed");
-    drawShortcut(L"Ctrl+Alt+Z", L"toggle zoom");
-    drawShortcut(L"Ctrl+Alt+0", L"reset to 100%");
+    drawShortcut(L"Alt++ / Alt+wheel", L"start zoom / zoom in");
+    drawShortcut(L"Alt+- / wheel", L"zoom out while zoomed");
     drawShortcut(L"Alt+arrows", L"pan while zoomed");
     drawShortcut(L"Mouse move", L"viewport follows pointer");
     drawShortcut(L"Pinch / Alt+wheel", L"zoom");
+    drawShortcut(L"Tray icon", L"menu / reset / exit");
     y += 12;
-    drawLine(smallFont, RGB(148, 163, 184), 22, L"Click anywhere to dismiss");
+    drawLine(smallFont, RGB(148, 163, 184), 22, L"Click anywhere to minimize");
 
     SelectObject(hdc, GetStockObject(SYSTEM_FONT));
     DeleteObject(titleFont);
@@ -564,6 +886,10 @@ static LRESULT CALLBACK SplashWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     case WM_ERASEBKGND:
         return 1;
 
+    case WM_CLOSE:
+        ShowWindow(hwnd, SW_MINIMIZE);
+        return 0;
+
     case WM_PAINT:
         PaintSplash(hwnd);
         return 0;
@@ -574,13 +900,13 @@ static LRESULT CALLBACK SplashWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     case WM_NCLBUTTONDOWN:
     case WM_NCRBUTTONDOWN:
     case WM_NCMBUTTONDOWN:
-        DestroyWindow(hwnd);
+        ShowWindow(hwnd, SW_MINIMIZE);
         return 0;
 
     case WM_KEYDOWN:
         if (wParam == VK_ESCAPE)
         {
-            DestroyWindow(hwnd);
+            ShowWindow(hwnd, SW_MINIMIZE);
             return 0;
         }
         return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -614,7 +940,7 @@ static void ShowSplash(HINSTANCE hInstance)
 
     const int x = (DesktopW() - kSplashWidth) / 2;
     const int y = (DesktopH() - kSplashHeight) / 2;
-    g_splash = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+    g_splash = CreateWindowExW(WS_EX_TOPMOST,
                                className, L"bzoom quick start", WS_POPUP,
                                x, y, kSplashWidth, kSplashHeight,
                                nullptr, nullptr, hInstance, nullptr);
@@ -641,8 +967,9 @@ static void ShowSplash(HINSTANCE hInstance)
 static void Cleanup()
 {
     UnregisterZoomHotkeys();
-    UnregisterHotKey(g_hwnd, kHotkeyZoomReset);
-    UnregisterHotKey(g_hwnd, kHotkeyZoomToggle);
+    UnregisterHotKey(g_hwnd, kHotkeyZoomIn);
+    UnregisterHotKey(g_hwnd, kHotkeyZoomInShifted);
+    UnregisterHotKey(g_hwnd, kHotkeyZoomInNumpad);
     if (g_splash)
     {
         DestroyWindow(g_splash);
@@ -658,6 +985,7 @@ static void Cleanup()
         g_mouseHook = nullptr;
     }
     pMagSetInputTransform(FALSE, nullptr, nullptr);
+    g_inputTransformActive = false;
     pMagSetFullscreenTransform(1.0f, 0, 0);
     pMagUninitialize();
 }
@@ -670,11 +998,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         switch (wParam)
         {
         case kHotkeyZoomIn:
+        case kHotkeyZoomInShifted:
         case kHotkeyZoomInNumpad:  ZoomBy(kZoomStep); break;
         case kHotkeyZoomOut:
         case kHotkeyZoomOutNumpad: ZoomBy(1.0f / kZoomStep); break;
-        case kHotkeyZoomReset: ZoomReset(); break;
-        case kHotkeyZoomToggle: ZoomToggle(); break;
         case kHotkeyPanLeft:  PanAndFollow(-kPanStep, 0); break;
         case kHotkeyPanRight: PanAndFollow(kPanStep, 0); break;
         case kHotkeyPanUp:    PanAndFollow(0, -kPanStep); break;
@@ -704,27 +1031,40 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         PanBy(static_cast<short>(wParam) / 3, 0);
         return 0;
 
-    case kTrayCallback:
-        if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU)
-        {
-            ShowTrayMenu();
-        }
-        else if (LOWORD(lParam) == NIN_SELECT)
-        {
-            ZoomToggle();
-            UpdateTrayTip();
-        }
+    case kMouseRemapDrain:
+        DrainRemappedMouse();
+        return 0;
+
+    case kTrayMenuReopen:
+        ShowTrayMenuAt(g_trayMenuPoint.x, g_trayMenuPoint.y);
+        return 0;
+
+    case kShowInformation:
+        ShowInformationDialog(wParam);
         return 0;
 
     case WM_COMMAND:
         switch (LOWORD(wParam))
         {
-        case kMenuZoomIn:    ZoomBy(kZoomStep); break;
-        case kMenuZoomOut:   ZoomBy(1.0f / kZoomStep); break;
+        case kMenuZoomIn:
+            ZoomBy(kZoomStep);
+            PostMessageW(hwnd, kTrayMenuReopen, 0, 0);
+            break;
+        case kMenuZoomOut:
+            ZoomBy(1.0f / kZoomStep);
+            PostMessageW(hwnd, kTrayMenuReopen, 0, 0);
+            break;
         case kMenuZoomReset: ZoomReset(); break;
         case kMenuExit:      DestroyWindow(hwnd); break;
         }
         UpdateTrayTip();
+        return 0;
+
+    case kTrayCallback:
+        if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU)
+        {
+            ShowTrayMenu();
+        }
         return 0;
 
     case WM_DESTROY:
@@ -737,8 +1077,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
 }
 
-int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int)
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR commandLine, int)
 {
+    SetCurrentProcessExplicitAppUserModelID(kAppUserModelId);
+    if (HandleInformationCommand(commandLine))
+    {
+        return 0;
+    }
+
     HANDLE singleInstanceMutex = CreateMutexW(nullptr, TRUE, L"Local\\bzoom.single-instance");
     if (!singleInstanceMutex)
     {
@@ -778,9 +1124,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int)
         return 1;
     }
 
-    const int mod = MOD_CONTROL | MOD_ALT;
-    RegisterHotKey(g_hwnd, kHotkeyZoomReset, mod, '0');
-    RegisterHotKey(g_hwnd, kHotkeyZoomToggle,mod, 'Z');
+    RegisterHotKey(g_hwnd, kHotkeyZoomIn, MOD_ALT, VK_OEM_PLUS);
+    RegisterHotKey(g_hwnd, kHotkeyZoomInShifted, MOD_ALT | MOD_SHIFT, VK_OEM_PLUS);
+    RegisterHotKey(g_hwnd, kHotkeyZoomInNumpad, MOD_ALT, VK_ADD);
 
     g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, LowLevelMouseProc,
                                     nullptr, 0);
@@ -792,6 +1138,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int)
     UpdateTrayTip();
     ShowSplash(hInstance);
 
+    const bool comInitialized =
+        SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
+    if (comInitialized)
+    {
+        ConfigureTaskbarJumpList();
+    }
+
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0)
     {
@@ -799,5 +1152,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int)
         DispatchMessageW(&msg);
     }
 
+    if (comInitialized)
+    {
+        CoUninitialize();
+    }
     return static_cast<int>(msg.wParam);
 }
